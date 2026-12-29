@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FindIt</string>
+    <string name="home_brand">FindIt</string>
+    <string name="home_headline">Lost Something?</string>
+    <string name="home_tagline">Let\'s Find It.</string>
+</resources>

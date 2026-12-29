@@ -1,0 +1,14 @@
+{
+  "name": "findit-firebase-rules-tests",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Firebase Emulator Suite security rules verification tests for FindIt",
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "test:emulators": "firebase emulators:exec --only \"auth,firestore,storage\" --project demo-findit \"npm test\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^3.0.4",
+    "firebase": "^10.14.1"
+  }
+}

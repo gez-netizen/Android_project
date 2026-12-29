@@ -1,0 +1,19 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /report_images/{ownerId}/{imageFile} {
+      // Only signed-in users can read report images (no unrestricted public access)
+      allow read: if request.auth != null;
+
+      // Only the report owner can upload or replace their own image (< 5 MB, safe raster image MIME type)
+      allow create, update: if request.auth != null
+        && request.auth.uid == ownerId
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp)');
+
+      allow delete: if request.auth != null
+        && request.auth.uid == ownerId;
+    }
+  }
+}

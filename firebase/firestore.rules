@@ -1,0 +1,222 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidReportKind(kind) {
+      return kind in ['LOST', 'FOUND'];
+    }
+
+    function isValidReportStatus(status) {
+      return status in ['OPEN', 'RESOLVED'];
+    }
+
+    // User profile, FCM device tokens, match dismissals, and private notifications
+    match /users/{uid} {
+      allow read, delete: if isOwner(uid);
+      allow create, update: if isOwner(uid)
+        && (!('uid' in request.resource.data) || request.resource.data.uid == uid)
+        && (!('matchAlertsEnabled' in request.resource.data) || request.resource.data.matchAlertsEnabled is bool);
+
+      match /devices/{deviceId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && request.resource.data.token is string
+          && request.resource.data.token.size() > 0;
+      }
+
+      match /match_preferences/{pairKey} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && request.resource.data.dismissed is bool;
+      }
+
+      match /notifications/{notificationId} {
+        allow read, delete: if isOwner(uid);
+
+        allow update: if isOwner(uid)
+          && request.resource.data.recipientId == uid
+          && request.resource.data.type == resource.data.type
+          && request.resource.data.createdAtEpochMillis == resource.data.createdAtEpochMillis
+          && request.resource.data.isUnread is bool;
+
+        // Users may create notifications in their own inbox (including locally computed
+        // POTENTIAL_MATCH alerts). Cross-user notification delivery is strictly limited to
+        // recovery-linked events backed by an existing recovery_requests document in which
+        // both sender and recipient are participants; cross-user POTENTIAL_MATCH and
+        // unlinked REPORT_STATUS_CHANGED writes are denied to prevent inbox spoofing/spam.
+        allow create: if isSignedIn()
+          && request.resource.data.recipientId == uid
+          && request.resource.data.title is string
+          && request.resource.data.title.size() > 0
+          && request.resource.data.title.size() <= 160
+          && request.resource.data.message is string
+          && request.resource.data.message.size() <= 1000
+          && request.resource.data.isUnread is bool
+          && request.resource.data.createdAtEpochMillis is int
+          && request.resource.data.type in [
+            'POTENTIAL_MATCH',
+            'NEW_RECOVERY_REQUEST',
+            'REQUEST_APPROVED',
+            'REQUEST_REJECTED',
+            'HANDOVER_CONFIRMED',
+            'ITEM_RECOVERED',
+            'REPORT_STATUS_CHANGED'
+          ]
+          && (
+            isOwner(uid)
+            || (
+              request.resource.data.isUnread == true
+              && request.resource.data.relatedRequestCloudId is string
+              && exists(/databases/$(database)/documents/recovery_requests/$(request.resource.data.relatedRequestCloudId))
+              && request.auth.uid in get(/databases/$(database)/documents/recovery_requests/$(request.resource.data.relatedRequestCloudId)).data.participants
+              && uid in get(/databases/$(database)/documents/recovery_requests/$(request.resource.data.relatedRequestCloudId)).data.participants
+              && (
+                !('relatedReportCloudId' in request.resource.data)
+                || request.resource.data.relatedReportCloudId == null
+                || request.resource.data.relatedReportCloudId == get(/databases/$(database)/documents/recovery_requests/$(request.resource.data.relatedRequestCloudId)).data.itemCloudId
+              )
+              && (
+                request.resource.data.type in [
+                  'NEW_RECOVERY_REQUEST',
+                  'REQUEST_APPROVED',
+                  'REQUEST_REJECTED',
+                  'HANDOVER_CONFIRMED',
+                  'ITEM_RECOVERED'
+                ]
+                || (
+                  request.resource.data.type == 'REPORT_STATUS_CHANGED'
+                  && request.resource.data.relatedReportCloudId == get(/databases/$(database)/documents/recovery_requests/$(request.resource.data.relatedRequestCloudId)).data.itemCloudId
+                  && get(/databases/$(database)/documents/recovery_requests/$(request.resource.data.relatedRequestCloudId)).data.reporterId == request.auth.uid
+                  && get(/databases/$(database)/documents/recovery_requests/$(request.resource.data.relatedRequestCloudId)).data.requesterId == uid
+                )
+              )
+            )
+          );
+      }
+    }
+
+    // Publicly browsable Lost & Found reports (authenticated users only; strict owner mutation)
+    match /reports/{reportId} {
+      allow read: if isSignedIn();
+
+      allow create: if isSignedIn()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.title is string
+        && request.resource.data.title.size() >= 3
+        && request.resource.data.description is string
+        && request.resource.data.description.size() >= 10
+        && request.resource.data.location is string
+        && request.resource.data.location.size() >= 2
+        && isValidReportKind(request.resource.data.kind)
+        && isValidReportStatus(request.resource.data.status)
+        && request.resource.data.reportedAtEpochMillis is int
+        && request.resource.data.updatedAtEpochMillis is int
+        && request.resource.data.isDeleted == false;
+
+      allow update: if isSignedIn()
+        && resource.data.ownerId == request.auth.uid
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.kind == resource.data.kind
+        && request.resource.data.reportedAtEpochMillis == resource.data.reportedAtEpochMillis
+        && isValidReportStatus(request.resource.data.status)
+        && request.resource.data.isDeleted is bool
+        && (
+          request.resource.data.isDeleted == true
+          || (
+            request.resource.data.title is string
+            && request.resource.data.title.size() >= 3
+            && request.resource.data.description is string
+            && request.resource.data.description.size() >= 10
+            && request.resource.data.location is string
+            && request.resource.data.location.size() >= 2
+          )
+        );
+
+      allow delete: if isSignedIn()
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    // Recovery requests & private verification details (requester + reporter only)
+    match /recovery_requests/{requestId} {
+      allow read: if isSignedIn()
+        && (resource.data.requesterId == request.auth.uid || resource.data.reporterId == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && request.resource.data.requesterId == request.auth.uid
+        && request.resource.data.reporterId != request.auth.uid
+        && request.resource.data.message is string
+        && request.resource.data.message.size() >= 10
+        && request.resource.data.privateVerificationDetails is string
+        && request.resource.data.privateVerificationDetails.size() >= 5
+        && request.resource.data.createdAtEpochMillis is int
+        && request.resource.data.updatedAtEpochMillis is int
+        && request.resource.data.status == 'PENDING'
+        && request.resource.data.reporterConfirmedRecovery == false
+        && request.resource.data.requesterAcknowledgedRecovery == false
+        && request.resource.data.participants is list
+        && request.resource.data.participants.size() == 2
+        && request.auth.uid in request.resource.data.participants
+        && request.resource.data.reporterId in request.resource.data.participants
+        && exists(/databases/$(database)/documents/reports/$(request.resource.data.itemCloudId))
+        && get(/databases/$(database)/documents/reports/$(request.resource.data.itemCloudId)).data.ownerId == request.resource.data.reporterId
+        && get(/databases/$(database)/documents/reports/$(request.resource.data.itemCloudId)).data.status == 'OPEN'
+        && get(/databases/$(database)/documents/reports/$(request.resource.data.itemCloudId)).data.isDeleted == false;
+
+      allow update: if isSignedIn()
+        && (resource.data.requesterId == request.auth.uid || resource.data.reporterId == request.auth.uid)
+        && request.resource.data.requesterId == resource.data.requesterId
+        && request.resource.data.reporterId == resource.data.reporterId
+        && request.resource.data.itemCloudId == resource.data.itemCloudId
+        && request.resource.data.participants == resource.data.participants
+        && request.resource.data.message == resource.data.message
+        && request.resource.data.privateVerificationDetails == resource.data.privateVerificationDetails
+        && request.resource.data.additionalNote == resource.data.additionalNote
+        && request.resource.data.createdAtEpochMillis == resource.data.createdAtEpochMillis
+        && (
+          // Reporter approves or rejects a pending request (requester cannot approve/reject own claim)
+          (
+            resource.data.status == 'PENDING'
+            && request.auth.uid == resource.data.reporterId
+            && request.resource.data.status in ['APPROVED', 'REJECTED']
+            && request.resource.data.reporterConfirmedRecovery == false
+            && request.resource.data.requesterAcknowledgedRecovery == false
+          )
+          ||
+          // Reporter confirms physical handover on an approved request
+          (
+            resource.data.status == 'APPROVED'
+            && request.auth.uid == resource.data.reporterId
+            && request.resource.data.reporterConfirmedRecovery == true
+            && request.resource.data.requesterAcknowledgedRecovery == resource.data.requesterAcknowledgedRecovery
+            && (
+              (request.resource.data.requesterAcknowledgedRecovery == true && request.resource.data.status == 'COMPLETED')
+              || (request.resource.data.requesterAcknowledgedRecovery == false && request.resource.data.status == 'APPROVED')
+            )
+          )
+          ||
+          // Requester acknowledges receipt on an approved request
+          (
+            resource.data.status == 'APPROVED'
+            && request.auth.uid == resource.data.requesterId
+            && request.resource.data.requesterAcknowledgedRecovery == true
+            && request.resource.data.reporterConfirmedRecovery == resource.data.reporterConfirmedRecovery
+            && (
+              (request.resource.data.reporterConfirmedRecovery == true && request.resource.data.status == 'COMPLETED')
+              || (request.resource.data.reporterConfirmedRecovery == false && request.resource.data.status == 'APPROVED')
+            )
+          )
+        );
+
+      allow delete: if false;
+    }
+  }
+}
