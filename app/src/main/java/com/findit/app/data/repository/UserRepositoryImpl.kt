@@ -132,4 +132,12 @@ class UserRepositoryImpl(
             Result.failure(IllegalStateException("Unable to update local email reference."))
         }
     }
+
+    override suspend fun getLocalOnlyUserIds(): List<String> {
+        return userDao.getLocalOnlyUserIds()
+    }
+
+    override suspend fun deleteCloudUserMirror(userId: String): Int {
+        return userDao.deleteCloudUserMirror(userId)
+    }
 }

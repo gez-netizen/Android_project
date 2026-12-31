@@ -19,6 +19,10 @@ service cloud.firestore {
       return status in ['OPEN', 'RESOLVED'];
     }
 
+    function linkedRecoveryRequest(requestId) {
+      return get(/databases/$(database)/documents/recovery_requests/$(requestId));
+    }
+
     // User profile, FCM device tokens, match dismissals, and private notifications
     match /users/{uid} {
       allow read, delete: if isOwner(uid);
@@ -77,26 +81,62 @@ service cloud.firestore {
               request.resource.data.isUnread == true
               && request.resource.data.relatedRequestCloudId is string
               && exists(/databases/$(database)/documents/recovery_requests/$(request.resource.data.relatedRequestCloudId))
-              && request.auth.uid in get(/databases/$(database)/documents/recovery_requests/$(request.resource.data.relatedRequestCloudId)).data.participants
-              && uid in get(/databases/$(database)/documents/recovery_requests/$(request.resource.data.relatedRequestCloudId)).data.participants
+              && request.auth.uid in linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.participants
+              && uid in linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.participants
               && (
                 !('relatedReportCloudId' in request.resource.data)
                 || request.resource.data.relatedReportCloudId == null
-                || request.resource.data.relatedReportCloudId == get(/databases/$(database)/documents/recovery_requests/$(request.resource.data.relatedRequestCloudId)).data.itemCloudId
+                || request.resource.data.relatedReportCloudId == linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.itemCloudId
               )
               && (
-                request.resource.data.type in [
-                  'NEW_RECOVERY_REQUEST',
-                  'REQUEST_APPROVED',
-                  'REQUEST_REJECTED',
-                  'HANDOVER_CONFIRMED',
-                  'ITEM_RECOVERED'
-                ]
+                (
+                  request.resource.data.type == 'NEW_RECOVERY_REQUEST'
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.requesterId == request.auth.uid
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.reporterId == uid
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.status == 'PENDING'
+                )
+                || (
+                  request.resource.data.type == 'REQUEST_APPROVED'
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.reporterId == request.auth.uid
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.requesterId == uid
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.status == 'APPROVED'
+                )
+                || (
+                  request.resource.data.type == 'REQUEST_REJECTED'
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.reporterId == request.auth.uid
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.requesterId == uid
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.status == 'REJECTED'
+                )
+                || (
+                  request.resource.data.type == 'HANDOVER_CONFIRMED'
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.status == 'APPROVED'
+                  && (
+                    (
+                      linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.reporterId == request.auth.uid
+                      && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.requesterId == uid
+                      && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.reporterConfirmedRecovery == true
+                      && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.requesterAcknowledgedRecovery == false
+                    )
+                    || (
+                      linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.requesterId == request.auth.uid
+                      && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.reporterId == uid
+                      && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.requesterAcknowledgedRecovery == true
+                      && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.reporterConfirmedRecovery == false
+                    )
+                  )
+                )
+                || (
+                  request.resource.data.type == 'ITEM_RECOVERED'
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.status == 'COMPLETED'
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.reporterConfirmedRecovery == true
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.requesterAcknowledgedRecovery == true
+                  && uid != request.auth.uid
+                )
                 || (
                   request.resource.data.type == 'REPORT_STATUS_CHANGED'
-                  && request.resource.data.relatedReportCloudId == get(/databases/$(database)/documents/recovery_requests/$(request.resource.data.relatedRequestCloudId)).data.itemCloudId
-                  && get(/databases/$(database)/documents/recovery_requests/$(request.resource.data.relatedRequestCloudId)).data.reporterId == request.auth.uid
-                  && get(/databases/$(database)/documents/recovery_requests/$(request.resource.data.relatedRequestCloudId)).data.requesterId == uid
+                  && request.resource.data.relatedReportCloudId == linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.itemCloudId
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.reporterId == request.auth.uid
+                  && linkedRecoveryRequest(request.resource.data.relatedRequestCloudId).data.requesterId == uid
                 )
               )
             )

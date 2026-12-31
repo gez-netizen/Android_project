@@ -3,6 +3,7 @@ package com.findit.app.di
 import android.content.Context
 import android.provider.Settings
 import androidx.room.withTransaction
+import com.findit.app.BuildConfig
 import com.findit.app.data.local.FindItDatabase
 import com.findit.app.data.local.preferences.SharedPrefsSessionStorage
 import com.findit.app.data.local.preferences.SharedPrefsUserPreferencesRepository
@@ -53,7 +54,10 @@ class AppContainer(context: Context) {
     private val appContext = context.applicationContext
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val database = FindItDatabase.getInstance(appContext)
-    private val firebaseConfigured: Boolean = FirebaseRuntimeConfig.isFirebaseConfigured(appContext)
+    private val firebaseConfigured: Boolean = run {
+        FirebaseRuntimeConfig.configureForDebugEmulatorIfEnabled(appContext)
+        FirebaseRuntimeConfig.isFirebaseConfigured(appContext)
+    }
 
     val reportRepository: ReportRepository = ReportRepositoryImpl(
         reportDao = database.reportDao(),
@@ -138,7 +142,7 @@ class AppContainer(context: Context) {
         null
     }
 
-    private val firebaseStorageImageService = if (firebaseConfigured) {
+    private val firebaseStorageImageService = if (firebaseConfigured && BuildConfig.ENABLE_CLOUD_STORAGE) {
         FirebaseStorageImageServiceImpl(appContext, FirebaseStorage.getInstance())
     } else {
         null
@@ -172,6 +176,7 @@ class AppContainer(context: Context) {
         cloudUserDataSource = firestoreUserDataSource,
         cloudMatchPreferenceDataSource = firestoreMatchPreferenceDataSource,
         cloudImageStorageService = firebaseStorageImageService,
+        isCloudStorageEnabled = { firebaseConfigured && BuildConfig.ENABLE_CLOUD_STORAGE },
         networkMonitor = networkMonitor,
         syncScheduler = syncScheduler,
         deviceIdProvider = { deviceId },
@@ -195,6 +200,7 @@ class AppContainer(context: Context) {
             notificationDao = database.notificationDao(),
             reportMatchDao = database.reportMatchDao(),
             cloudSyncManager = cloudSyncManager,
+            reportImageStorage = reportImageStorage,
             runInTransaction = { block -> database.withTransaction { block() } },
         )
 

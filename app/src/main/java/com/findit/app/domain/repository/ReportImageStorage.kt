@@ -7,4 +7,6 @@ interface ReportImageStorage {
     suspend fun persistImage(sourceUriString: String): Result<String>
 
     suspend fun deleteImage(storedPath: String?)
+
+    suspend fun deleteOrphanedCloudImages(referencedPaths: Set<String>) {}
 }

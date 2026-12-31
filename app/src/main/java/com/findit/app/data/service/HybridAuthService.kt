@@ -12,6 +12,7 @@ import com.findit.app.domain.model.AuthState
 import com.findit.app.domain.model.DemoPersona
 import com.findit.app.domain.model.User
 import com.findit.app.domain.model.toGuestUser
+import com.findit.app.domain.repository.ReportImageStorage
 import com.findit.app.domain.repository.SessionRecord
 import com.findit.app.domain.repository.SessionStorage
 import com.findit.app.domain.repository.UserPreferencesRepository
@@ -46,6 +47,7 @@ class HybridAuthService(
     private val notificationDao: NotificationDao,
     private val reportMatchDao: ReportMatchDao,
     private val cloudSyncManager: CloudSyncManager,
+    private val reportImageStorage: ReportImageStorage? = null,
     private val runInTransaction: suspend (suspend () -> Unit) -> Unit = { block -> block() },
     private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val nowProvider: () -> Long = { System.currentTimeMillis() },
@@ -54,6 +56,15 @@ class HybridAuthService(
     private val authMutex = Mutex()
     private val _authState = MutableStateFlow<AuthState>(AuthState.Loading)
     override val authState: StateFlow<AuthState> = _authState.asStateFlow()
+    private val cleanupHelper = AccountLogoutCleanupHelper(
+        userRepository = userRepository,
+        reportDao = reportDao,
+        recoveryRequestDao = recoveryRequestDao,
+        notificationDao = notificationDao,
+        reportMatchDao = reportMatchDao,
+        reportImageStorage = reportImageStorage,
+        runInTransaction = runInTransaction,
+    )
 
     override suspend fun restoreSession() {
         if (!isCloudEnabled() || cloudAuthDataSource == null) {
@@ -64,10 +75,25 @@ class HybridAuthService(
         }
 
         authMutex.withLock {
+            if (sessionStorage.isPendingCloudSignOut()) {
+                val signOutSucceeded = runCatching { cloudAuthDataSource?.signOut() }.isSuccess
+                if (signOutSucceeded) {
+                    sessionStorage.setPendingCloudSignOut(false)
+                }
+                drainPendingCleanups()
+                sessionStorage.clearSession()
+                userPreferencesRepository.setGuestSignedIn(false)
+                userPreferencesRepository.setActiveUserId("")
+                _authState.value = AuthState.Unauthenticated
+                cloudSyncManager.stopRealtimeSync()
+                return
+            }
+
             val stored = runCatching { sessionStorage.readSession() }.getOrNull()
             if (stored != null && stored.isGuest) {
                 val persona = DemoPersona.entries.firstOrNull { it.userId == stored.userId }
                 if (persona != null && stored.expiresAtEpochMillis > nowProvider()) {
+                    drainPendingCleanups()
                     val guestUser = persona.toGuestUser()
                     userPreferencesRepository.setActiveUserId(guestUser.id)
                     userPreferencesRepository.setGuestSignedIn(true)
@@ -79,6 +105,7 @@ class HybridAuthService(
 
             val firebaseUid = cloudAuthDataSource.currentUid
             if (firebaseUid.isNullOrBlank()) {
+                drainPendingCleanups()
                 sessionStorage.clearSession()
                 userPreferencesRepository.setGuestSignedIn(false)
                 userPreferencesRepository.setActiveUserId("")
@@ -86,6 +113,8 @@ class HybridAuthService(
                 cloudSyncManager.stopRealtimeSync()
                 return
             }
+
+            drainPendingCleanups(excludeUid = firebaseUid)
 
             val localMirror = userRepository.getUserById(firebaseUid)
             val remoteProfile = runCatching { cloudUserDataSource?.getUserProfile(firebaseUid) }.getOrNull()
@@ -165,6 +194,9 @@ class HybridAuthService(
                 updatedAtEpochMillis = normalizedProfile.updatedAtEpochMillis,
             )
             migrateVerifiedLocalAccountIfPresent(cleanEmail, password, profile.uid)
+            sessionStorage.setPendingCloudSignOut(false)
+            sessionStorage.removePendingCleanupUserId(profile.uid)
+            drainPendingCleanups(excludeUid = profile.uid)
             syncLocalUserMirror(domainUser)
             persistCloudSession(domainUser, matchAlertsEnabled = true, now = now)
             Result.success(domainUser)
@@ -202,6 +234,9 @@ class HybridAuthService(
                 updatedAtEpochMillis = finalProfile.updatedAtEpochMillis.takeIf { it > 0L } ?: now,
             )
             migrateVerifiedLocalAccountIfPresent(cleanEmail, password, domainUser.id)
+            sessionStorage.setPendingCloudSignOut(false)
+            sessionStorage.removePendingCleanupUserId(domainUser.id)
+            drainPendingCleanups(excludeUid = domainUser.id)
             syncLocalUserMirror(domainUser)
             persistCloudSession(domainUser, finalProfile.matchAlertsEnabled, now)
             Result.success(domainUser)
@@ -209,13 +244,17 @@ class HybridAuthService(
     }
 
     override suspend fun continueAsGuest(): Result<User> {
-        cloudSyncManager.stopRealtimeSync()
-        if (isCloudEnabled()) {
-            cloudAuthDataSource?.signOut()
-        }
-        return localAuthService.continueAsGuest().also {
-            _authState.value = localAuthService.authState.value
-            cloudSyncManager.startRealtimeSyncIfEligible(_authState.value)
+        return authMutex.withLock {
+            cloudSyncManager.stopRealtimeSync()
+            if (isCloudEnabled()) {
+                val signOutResult = runCatching { cloudAuthDataSource?.signOut() }
+                sessionStorage.setPendingCloudSignOut(signOutResult.isFailure)
+                drainPendingCleanups()
+            }
+            localAuthService.continueAsGuest().also {
+                _authState.value = localAuthService.authState.value
+                cloudSyncManager.startRealtimeSyncIfEligible(_authState.value)
+            }
         }
     }
 
@@ -307,19 +346,41 @@ class HybridAuthService(
 
     override suspend fun logout() {
         authMutex.withLock {
-            val activeUid = (_authState.value as? AuthState.Authenticated)?.takeIf { !it.isGuest }?.user?.id
-            if (!activeUid.isNullOrBlank()) {
-                cloudSyncManager.unregisterCurrentDeviceToken(activeUid)
+            val activeAuth = _authState.value as? AuthState.Authenticated
+            val activeUid = activeAuth?.takeIf { !it.isGuest }?.user?.id
+            val isCloudAccount = isCloudEnabled() &&
+                !activeUid.isNullOrBlank() &&
+                DemoPersona.entries.none { it.userId == activeUid }
+
+            if (isCloudAccount) {
+                runCatching { cloudSyncManager.syncNow() }
+                runCatching { cloudSyncManager.unregisterCurrentDeviceToken(activeUid!!) }
             }
             cloudSyncManager.stopRealtimeSync()
+
+            if (isCloudAccount) {
+                sessionStorage.addPendingCleanupUserId(activeUid!!)
+            }
             if (isCloudEnabled()) {
-                cloudAuthDataSource?.signOut()
+                drainPendingCleanups()
+                val signOutResult = runCatching { cloudAuthDataSource?.signOut() }
+                sessionStorage.setPendingCloudSignOut(signOutResult.isFailure)
             }
             localAuthService.logout()
             sessionStorage.clearSession()
             userPreferencesRepository.setGuestSignedIn(false)
             userPreferencesRepository.setActiveUserId("")
             _authState.value = AuthState.Unauthenticated
+        }
+    }
+
+    private suspend fun drainPendingCleanups(excludeUid: String? = null) {
+        for (pendingUid in sessionStorage.getPendingCleanupUserIds()) {
+            if (pendingUid == excludeUid) continue
+            val succeeded = runCatching { cleanupHelper.cleanupAccountData(pendingUid) }.isSuccess
+            if (succeeded) {
+                sessionStorage.removePendingCleanupUserId(pendingUid)
+            }
         }
     }
 

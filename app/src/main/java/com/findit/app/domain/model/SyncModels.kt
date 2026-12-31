@@ -31,5 +31,6 @@ sealed interface CloudSyncStatus {
     data class SyncFailed(
         val message: String,
         val lastSyncedAtEpochMillis: Long? = null,
+        val diagnosticCode: String? = null,
     ) : CloudSyncStatus
 }

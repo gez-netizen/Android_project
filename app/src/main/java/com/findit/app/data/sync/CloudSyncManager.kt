@@ -25,6 +25,8 @@ import com.findit.app.domain.model.SyncState
 import com.findit.app.domain.repository.MatchRepository
 import com.findit.app.domain.repository.SyncCoordinator
 import com.findit.app.domain.repository.UserPreferencesRepository
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,6 +38,9 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -60,6 +65,7 @@ class CloudSyncManager(
     private val cloudImageStorageService: CloudImageStorageService?,
     private val networkMonitor: NetworkMonitor,
     private val syncScheduler: SyncScheduler,
+    private val isCloudStorageEnabled: () -> Boolean = { cloudImageStorageService != null },
     private val deviceIdProvider: () -> String = { "android_default_device" },
     private val nowProvider: () -> Long = { System.currentTimeMillis() },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
@@ -101,7 +107,7 @@ class CloudSyncManager(
                 launch {
                     reportSource.observeRecentReports()
                         .catch { err ->
-                            updateErrorStatus(err.message)
+                            updateErrorStatus(err)
                         }
                         .collect { remoteReports ->
                             val changed = mergeRemoteReports(remoteReports)
@@ -118,7 +124,7 @@ class CloudSyncManager(
                 launch {
                     reqSource.observeRequestsForUser(uid)
                         .catch { err ->
-                            updateErrorStatus(err.message)
+                            updateErrorStatus(err)
                         }
                         .collect { remoteRequests ->
                             val ownedReportResolved = mergeRemoteRequests(remoteRequests, uid)
@@ -135,7 +141,7 @@ class CloudSyncManager(
                 launch {
                     notifSource.observeNotificationsForUser(uid)
                         .catch { err ->
-                            updateErrorStatus(err.message)
+                            updateErrorStatus(err)
                         }
                         .collect { remoteNotifications ->
                             mergeRemoteNotifications(uid, remoteNotifications)
@@ -274,7 +280,7 @@ class CloudSyncManager(
                 pullCloudData(uid)
                 markSyncedNow()
             }.onFailure { error ->
-                updateErrorStatus(error.message)
+                updateErrorStatus(error)
                 syncScheduler.enqueueOneTimeSync()
             }
         }
@@ -283,28 +289,33 @@ class CloudSyncManager(
     private suspend fun pushPendingReports(uid: String) {
         val reportSource = cloudReportDataSource ?: return
         val pending = reportDao.getPendingSync().filter { it.ownerId == uid }
+        val activeStorage = if (isCloudStorageEnabled()) cloudImageStorageService else null
         for (entity in pending) {
             val cloudId = entity.cloudId ?: UUID.randomUUID().toString()
             if (entity.isDeletedLocally || entity.syncState == SyncState.PENDING_DELETE.name) {
                 reportSource.softDeleteReport(cloudId, uid, nowProvider()).getOrThrow()
                 if (!entity.cloudImagePath.isNullOrBlank()) {
-                    cloudImageStorageService?.deleteReportImage(entity.cloudImagePath)
+                    runCatching { activeStorage?.deleteReportImage(entity.cloudImagePath) }
                 }
                 reportDao.deleteById(entity.id)
                 continue
             }
 
             var resolvedCloudImagePath = entity.cloudImagePath
+            var imagePendingUpload = false
             val localImage = entity.imageUri
             if (localImage.isNullOrBlank() && !resolvedCloudImagePath.isNullOrBlank()) {
                 runCatching {
-                    cloudImageStorageService?.deleteReportImage(resolvedCloudImagePath)
+                    activeStorage?.deleteReportImage(resolvedCloudImagePath)
                 }
                 resolvedCloudImagePath = null
-            } else if (!localImage.isNullOrBlank() && resolvedCloudImagePath.isNullOrBlank()) {
-                val storage = cloudImageStorageService
-                if (storage != null) {
-                    resolvedCloudImagePath = storage.uploadReportImage(uid, cloudId, localImage).getOrThrow()
+            } else if (!localImage.isNullOrBlank() && resolvedCloudImagePath.isNullOrBlank() && activeStorage != null) {
+                val uploadResult = activeStorage.uploadReportImage(uid, cloudId, localImage)
+                if (uploadResult.isSuccess) {
+                    resolvedCloudImagePath = uploadResult.getOrNull()
+                } else {
+                    // Keep metadata syncing to Firestore; preserve local image as local-only/pending retry.
+                    imagePendingUpload = true
                 }
             }
 
@@ -329,8 +340,13 @@ class CloudSyncManager(
             reportDao.update(
                 entity.copy(
                     cloudId = cloudId,
+                    imageUri = entity.imageUri,
                     cloudImagePath = resolvedCloudImagePath,
-                    syncState = SyncState.SYNCED.name,
+                    syncState = if (imagePendingUpload) {
+                        SyncState.PENDING_UPLOAD.name
+                    } else {
+                        SyncState.SYNCED.name
+                    },
                 ),
             )
         }
@@ -460,8 +476,9 @@ class CloudSyncManager(
                 }
                 ReportMergeDecision.KeepLocal -> Unit
                 ReportMergeDecision.InsertRemote -> {
+                    val activeStorage = if (isCloudStorageEnabled()) cloudImageStorageService else null
                     val cachedLocalImage = remote.cloudImagePath?.let { path ->
-                        cloudImageStorageService?.ensureLocalCachedImage(path)?.getOrNull()
+                        activeStorage?.ensureLocalCachedImage(path)?.getOrNull()
                     }
                     reportDao.insert(
                         ReportEntity(
@@ -492,9 +509,16 @@ class CloudSyncManager(
                         remote.updatedAtEpochMillis > existing.updatedAtEpochMillis
                     val shouldRefreshImage = !remote.cloudImagePath.isNullOrBlank() &&
                         (existing.cloudImagePath != remote.cloudImagePath || existing.imageUri.isNullOrBlank() || imageUpdated)
+                    val activeStorage = if (isCloudStorageEnabled()) cloudImageStorageService else null
                     val localImagePath = when {
-                        remote.cloudImagePath.isNullOrBlank() -> null
-                        shouldRefreshImage -> cloudImageStorageService
+                        remote.cloudImagePath.isNullOrBlank() -> {
+                            if (existing.cloudImagePath.isNullOrBlank() && !existing.imageUri.isNullOrBlank()) {
+                                existing.imageUri
+                            } else {
+                                null
+                            }
+                        }
+                        shouldRefreshImage -> activeStorage
                             ?.ensureLocalCachedImage(remote.cloudImagePath, forceRefresh = imageUpdated)
                             ?.getOrNull() ?: existing.imageUri
                         else -> existing.imageUri
@@ -674,12 +698,66 @@ class CloudSyncManager(
         _syncStatus.value = CloudSyncStatus.Synced(nowProvider())
     }
 
-    private fun updateErrorStatus(message: String?) {
+    private fun updateErrorStatus(error: Throwable) {
         val lastSynced = (_syncStatus.value as? CloudSyncStatus.Synced)?.lastSyncedAtEpochMillis
             ?: (_syncStatus.value as? CloudSyncStatus.SyncFailed)?.lastSyncedAtEpochMillis
+        val sanitized = sanitizeSyncError(error)
         _syncStatus.value = CloudSyncStatus.SyncFailed(
-            message = message ?: "Sync could not complete.",
+            message = sanitized.userMessage,
             lastSyncedAtEpochMillis = lastSynced,
+            diagnosticCode = sanitized.diagnosticCode,
         )
+    }
+
+    internal data class SanitizedSyncError(
+        val userMessage: String,
+        val diagnosticCode: String,
+    )
+
+    internal companion object {
+        fun sanitizeFirestoreCodeName(codeName: String): SanitizedSyncError = when (codeName) {
+            "PERMISSION_DENIED" -> SanitizedSyncError(
+                userMessage = "You do not have permission to sync some items.",
+                diagnosticCode = "FIRESTORE_PERMISSION_DENIED",
+            )
+            "UNAUTHENTICATED" -> SanitizedSyncError(
+                userMessage = "Please sign in again to continue syncing.",
+                diagnosticCode = "FIRESTORE_UNAUTHENTICATED",
+            )
+            "UNAVAILABLE",
+            "DEADLINE_EXCEEDED" -> SanitizedSyncError(
+                userMessage = "Cloud service is temporarily unreachable. Changes remain saved locally.",
+                diagnosticCode = "FIRESTORE_$codeName",
+            )
+            "RESOURCE_EXHAUSTED" -> SanitizedSyncError(
+                userMessage = "Sync limit reached temporarily. Please try again later.",
+                diagnosticCode = "FIRESTORE_RESOURCE_EXHAUSTED",
+            )
+            else -> SanitizedSyncError(
+                userMessage = "Sync could not complete right now. Please try again.",
+                diagnosticCode = "FIRESTORE_$codeName",
+            )
+        }
+
+        fun sanitizeSyncError(error: Throwable): SanitizedSyncError {
+            return when (error) {
+                is FirebaseFirestoreException -> sanitizeFirestoreCodeName(error.code.name)
+                is FirebaseNetworkException,
+                is UnknownHostException,
+                is SocketTimeoutException,
+                is IOException -> SanitizedSyncError(
+                    userMessage = "Network error while syncing. Changes remain saved locally.",
+                    diagnosticCode = "NETWORK_IO_ERROR",
+                )
+                is SecurityException -> SanitizedSyncError(
+                    userMessage = "Access denied while syncing data.",
+                    diagnosticCode = "SECURITY_ERROR",
+                )
+                else -> SanitizedSyncError(
+                    userMessage = "Sync could not complete right now. Please try again.",
+                    diagnosticCode = "SYNC_${error::class.java.simpleName.ifBlank { "UNKNOWN" }}",
+                )
+            }
+        }
     }
 }

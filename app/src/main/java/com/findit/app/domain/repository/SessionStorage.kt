@@ -16,4 +16,14 @@ interface SessionStorage {
     fun saveSession(record: SessionRecord)
 
     fun clearSession()
+
+    fun getPendingCleanupUserIds(): Set<String> = emptySet()
+
+    fun addPendingCleanupUserId(userId: String) {}
+
+    fun removePendingCleanupUserId(userId: String) {}
+
+    fun isPendingCloudSignOut(): Boolean = false
+
+    fun setPendingCloudSignOut(pending: Boolean) {}
 }

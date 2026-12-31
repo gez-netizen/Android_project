@@ -24,6 +24,9 @@ interface ReportDao {
     @Query("SELECT * FROM reports WHERE id = :reportId AND isDeletedLocally = 0 LIMIT 1")
     suspend fun getById(reportId: Long): ReportEntity?
 
+    @Query("SELECT * FROM reports")
+    suspend fun getAllIncludingDeleted(): List<ReportEntity>
+
     @Query("SELECT * FROM reports WHERE id = :reportId LIMIT 1")
     suspend fun getByIdIncludingDeleted(reportId: Long): ReportEntity?
 

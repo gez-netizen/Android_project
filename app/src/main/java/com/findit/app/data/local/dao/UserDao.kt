@@ -42,6 +42,12 @@ interface UserDao {
         updatedAtEpochMillis: Long,
     ): Int
 
+    @Query("SELECT id FROM users WHERE passwordHash != ''")
+    suspend fun getLocalOnlyUserIds(): List<String>
+
+    @Query("DELETE FROM users WHERE id = :userId AND passwordHash = ''")
+    suspend fun deleteCloudUserMirror(userId: String): Int
+
     @Query("DELETE FROM users WHERE id = :userId")
     suspend fun deleteById(userId: String): Int
 

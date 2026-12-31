@@ -2,10 +2,14 @@ package com.findit.app.data.remote.firebase
 
 import com.findit.app.data.remote.CloudAuthDataSource
 import com.findit.app.data.remote.CloudUserProfile
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.FirebaseTooManyRequestsException
 import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthEmailException
 import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
 import com.google.firebase.auth.FirebaseAuthInvalidUserException
+import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
 import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.auth.FirebaseAuthWeakPasswordException
 import com.google.firebase.auth.UserProfileChangeRequest
@@ -92,15 +96,33 @@ class FirebaseAuthDataSourceImpl(
         firebaseAuth.signOut()
     }
 
-    private fun mapFirebaseAuthError(error: Throwable): Throwable {
-        val message = when (error) {
-            is FirebaseAuthUserCollisionException -> "An account with this email already exists."
-            is FirebaseAuthWeakPasswordException -> "Password is too weak. Use at least 8 characters with letters and numbers."
-            is FirebaseAuthInvalidCredentialsException -> "Invalid email or password."
-            is FirebaseAuthInvalidUserException -> "No active account found for this email."
-            else -> error.message ?: "Authentication failed. Please check your connection and try again."
+    private fun mapFirebaseAuthError(error: Throwable): Throwable = sanitizeAuthError(error)
+
+    internal companion object {
+        fun sanitizeAuthError(error: Throwable): IllegalStateException {
+            val message = when (error) {
+                is FirebaseAuthUserCollisionException ->
+                    "An account with this email already exists."
+                is FirebaseAuthWeakPasswordException ->
+                    "Password is too weak. Use at least 8 characters with letters and numbers."
+                is FirebaseAuthInvalidCredentialsException ->
+                    "Invalid email or password."
+                is FirebaseAuthInvalidUserException ->
+                    "No active account found for this email."
+                is FirebaseAuthRecentLoginRequiredException ->
+                    "Please log in again before performing this action."
+                is FirebaseAuthEmailException ->
+                    "Unable to process the email request right now. Please try again."
+                is FirebaseTooManyRequestsException ->
+                    "Too many attempts. Please wait a moment and try again."
+                is FirebaseNetworkException,
+                is java.io.IOException ->
+                    "Unable to reach the authentication server. Check your internet connection and try again."
+                else ->
+                    "Authentication failed. Please check your connection and try again."
+            }
+            return IllegalStateException(message, error)
         }
-        return IllegalStateException(message, error)
     }
 
     private inline fun <T> Result<T>.mapError(transform: (Throwable) -> Throwable): Result<T> {

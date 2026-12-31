@@ -42,4 +42,8 @@ interface UserRepository {
         replacementEmail: String,
         updatedAtEpochMillis: Long,
     ): Result<Unit>
+
+    suspend fun getLocalOnlyUserIds(): List<String> = emptyList()
+
+    suspend fun deleteCloudUserMirror(userId: String): Int = 0
 }

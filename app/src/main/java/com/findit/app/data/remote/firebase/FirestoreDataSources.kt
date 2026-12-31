@@ -13,10 +13,14 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.QuerySnapshot
 import com.google.firebase.firestore.SetOptions
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.tasks.await
 
 private object FirestoreCollections {
@@ -219,26 +223,48 @@ class FirestoreRecoveryRequestDataSourceImpl(
     private val firestore: FirebaseFirestore,
 ) : CloudRecoveryRequestDataSource {
 
-    override fun observeRequestsForUser(uid: String): Flow<List<CloudRecoveryRequestDto>> = callbackFlow {
-        val registration = firestore.collection(FirestoreCollections.RECOVERY_REQUESTS)
-            .whereArrayContains("participants", uid)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    close(error)
-                    return@addSnapshotListener
-                }
-                val list = snapshot?.documents?.mapNotNull(::toRequestDto).orEmpty()
-                trySend(list)
-            }
-        awaitClose { registration.remove() }
+    override fun observeRequestsForUser(uid: String): Flow<List<CloudRecoveryRequestDto>> {
+        val collection = firestore.collection(FirestoreCollections.RECOVERY_REQUESTS)
+        // Query requesterId and reporterId separately so Firestore security rules can
+        // statically validate each list query against resource.data.requesterId / reporterId.
+        return combineRecoveryRequestStreams(
+            requesterStream = observeRequestQueryMap(collection.whereEqualTo("requesterId", uid)),
+            reporterStream = observeRequestQueryMap(collection.whereEqualTo("reporterId", uid)),
+        )
     }
 
     override suspend fun fetchRequestsForUser(uid: String): Result<List<CloudRecoveryRequestDto>> = runCatching {
-        val snapshot = firestore.collection(FirestoreCollections.RECOVERY_REQUESTS)
-            .whereArrayContains("participants", uid)
-            .get()
-            .await()
-        snapshot.documents.mapNotNull(::toRequestDto)
+        val collection = firestore.collection(FirestoreCollections.RECOVERY_REQUESTS)
+        coroutineScope {
+            val requesterDeferred = async {
+                toRequestMap(collection.whereEqualTo("requesterId", uid).get().await())
+            }
+            val reporterDeferred = async {
+                toRequestMap(collection.whereEqualTo("reporterId", uid).get().await())
+            }
+            mergeRecoveryRequestMaps(requesterDeferred.await(), reporterDeferred.await())
+        }
+    }
+
+    private fun observeRequestQueryMap(query: Query): Flow<Map<String, CloudRecoveryRequestDto>> = callbackFlow {
+        val registration = query.addSnapshotListener { snapshot, error ->
+            if (error != null) {
+                close(error)
+                return@addSnapshotListener
+            }
+            trySend(toRequestMap(snapshot))
+        }
+        awaitClose { registration.remove() }
+    }
+
+    private fun toRequestMap(snapshot: QuerySnapshot?): Map<String, CloudRecoveryRequestDto> {
+        val documents = snapshot?.documents ?: return emptyMap()
+        val byDocId = LinkedHashMap<String, CloudRecoveryRequestDto>(documents.size)
+        for (doc in documents) {
+            val dto = toRequestDto(doc) ?: continue
+            byDocId[doc.id] = dto
+        }
+        return byDocId
     }
 
     override suspend fun upsertRequest(request: CloudRecoveryRequestDto): Result<Unit> = runCatching {
@@ -284,6 +310,33 @@ class FirestoreRecoveryRequestDataSourceImpl(
             updatedAtEpochMillis = doc.getLong("updatedAtEpochMillis") ?: 0L,
         )
     }
+}
+
+internal fun combineRecoveryRequestStreams(
+    requesterStream: Flow<Map<String, CloudRecoveryRequestDto>>,
+    reporterStream: Flow<Map<String, CloudRecoveryRequestDto>>,
+): Flow<List<CloudRecoveryRequestDto>> = combine(requesterStream, reporterStream, ::mergeRecoveryRequestMaps)
+
+internal fun mergeRecoveryRequestMaps(
+    requesterByDocId: Map<String, CloudRecoveryRequestDto>,
+    reporterByDocId: Map<String, CloudRecoveryRequestDto>,
+): List<CloudRecoveryRequestDto> {
+    val merged = LinkedHashMap<String, CloudRecoveryRequestDto>(
+        requesterByDocId.size + reporterByDocId.size,
+    )
+    for ((docId, dto) in requesterByDocId) {
+        merged[docId] = dto
+    }
+    for ((docId, dto) in reporterByDocId) {
+        val existing = merged[docId]
+        if (existing == null || dto.updatedAtEpochMillis >= existing.updatedAtEpochMillis) {
+            merged[docId] = dto
+        }
+    }
+    return merged.values.sortedWith(
+        compareByDescending<CloudRecoveryRequestDto> { it.updatedAtEpochMillis }
+            .thenBy { it.cloudId },
+    )
 }
 
 class FirestoreNotificationDataSourceImpl(

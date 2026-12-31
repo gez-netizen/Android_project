@@ -27,6 +27,12 @@ class FakeReportDao : ReportDao {
     private var nextId = 1L
     private val items = MutableStateFlow<List<ReportEntity>>(emptyList())
 
+    fun snapshot(): List<ReportEntity> = items.value.toList()
+
+    fun restore(snapshot: List<ReportEntity>) {
+        items.value = snapshot.toList()
+    }
+
     override fun observeAll(): Flow<List<ReportEntity>> {
         return items.map { list ->
             list.filter { !it.isDeletedLocally }.sortedByDescending { it.reportedAtEpochMillis }
@@ -50,6 +56,10 @@ class FakeReportDao : ReportDao {
 
     override suspend fun getById(reportId: Long): ReportEntity? {
         return items.value.firstOrNull { it.id == reportId && !it.isDeletedLocally }
+    }
+
+    override suspend fun getAllIncludingDeleted(): List<ReportEntity> {
+        return items.value
     }
 
     override suspend fun getByIdIncludingDeleted(reportId: Long): ReportEntity? {
@@ -169,6 +179,12 @@ class FakeRecoveryRequestDao : RecoveryRequestDao {
     private var nextId = 1L
     private val items = MutableStateFlow<List<RecoveryRequestEntity>>(emptyList())
 
+    fun snapshot(): List<RecoveryRequestEntity> = items.value.toList()
+
+    fun restore(snapshot: List<RecoveryRequestEntity>) {
+        items.value = snapshot.toList()
+    }
+
     override fun observeByRequester(userId: String): Flow<List<RecoveryRequestEntity>> {
         return items.map { list ->
             list.filter { it.requesterId == userId }
@@ -276,11 +292,35 @@ class FakeRecoveryRequestDao : RecoveryRequestDao {
         }
         return updatedCount
     }
+
+    override suspend fun deleteSyncedForAccount(userId: String, protectedUserIds: List<String>): Int {
+        val protectedSet = protectedUserIds.toSet()
+        val before = items.value.size
+        items.update { list ->
+            list.filterNot {
+                it.syncState == "SYNCED" &&
+                    (it.requesterId == userId || it.reporterId == userId) &&
+                    it.requesterId !in protectedSet &&
+                    it.reporterId !in protectedSet
+            }
+        }
+        return before - items.value.size
+    }
+
+    override suspend fun getReferencedReportIds(): List<Long> {
+        return items.value.map { it.itemId }.distinct()
+    }
 }
 
 class FakeNotificationDao : NotificationDao {
     private var nextId = 1L
     private val items = MutableStateFlow<List<NotificationEntity>>(emptyList())
+
+    fun snapshot(): List<NotificationEntity> = items.value.toList()
+
+    fun restore(snapshot: List<NotificationEntity>) {
+        items.value = snapshot.toList()
+    }
 
     override fun observeByRecipient(recipientId: String): Flow<List<NotificationEntity>> {
         return items.map { list ->
@@ -394,11 +434,24 @@ class FakeNotificationDao : NotificationDao {
         items.update { list -> list.filterNot { it.recipientId == recipientId } }
         return before - items.value.size
     }
+
+    override suspend fun deleteSyncedForRecipient(recipientId: String): Int {
+        val before = items.value.size
+        items.update { list ->
+            list.filterNot { it.recipientId == recipientId && it.syncState == "SYNCED" }
+        }
+        return before - items.value.size
+    }
+
+    override suspend fun getReferencedReportIds(): List<Long> {
+        return items.value.mapNotNull { it.relatedReportId }.distinct()
+    }
 }
 
 class FakeReportImageStorage : ReportImageStorage {
     var shouldFailPersist: Boolean = false
     val deletedPaths = mutableListOf<String>()
+    val cloudCacheFiles = mutableSetOf<String>()
 
     override suspend fun persistImage(sourceUriString: String): Result<String> {
         return if (shouldFailPersist) {
@@ -411,7 +464,14 @@ class FakeReportImageStorage : ReportImageStorage {
     override suspend fun deleteImage(storedPath: String?) {
         if (!storedPath.isNullOrBlank()) {
             deletedPaths += storedPath
+            cloudCacheFiles.remove(storedPath)
         }
+    }
+
+    override suspend fun deleteOrphanedCloudImages(referencedPaths: Set<String>) {
+        val toRemove = cloudCacheFiles.filter { it !in referencedPaths }
+        deletedPaths += toRemove
+        cloudCacheFiles.removeAll(toRemove.toSet())
     }
 }
 
@@ -469,6 +529,13 @@ class FakeUserPreferencesRepository(
 class FakeReportMatchDao : ReportMatchDao {
     private var nextId = 1L
     private val items = MutableStateFlow<List<ReportMatchEntity>>(emptyList())
+    var shouldThrowOnDelete: Boolean = false
+
+    fun snapshot(): List<ReportMatchEntity> = items.value.toList()
+
+    fun restore(snapshot: List<ReportMatchEntity>) {
+        items.value = snapshot.toList()
+    }
 
     override fun observeForUser(userId: String): Flow<List<ReportMatchEntity>> {
         return items.map { list ->
@@ -597,6 +664,30 @@ class FakeReportMatchDao : ReportMatchDao {
         }
         return count
     }
+
+    override suspend fun deleteForAccount(userId: String, protectedUserIds: List<String>): Int {
+        if (shouldThrowOnDelete) {
+            throw IllegalStateException("Simulated DB failure during match cleanup")
+        }
+        val protectedSet = protectedUserIds.toSet()
+        val before = items.value.size
+        items.update { list ->
+            list.filterNot {
+                (it.lostOwnerId == userId || it.foundOwnerId == userId) &&
+                    it.lostOwnerId !in protectedSet &&
+                    it.foundOwnerId !in protectedSet
+            }
+        }
+        return before - items.value.size
+    }
+
+    override suspend fun getReferencedLostReportIds(): List<Long> {
+        return items.value.map { it.lostReportId }.distinct()
+    }
+
+    override suspend fun getReferencedFoundReportIds(): List<Long> {
+        return items.value.map { it.foundReportId }.distinct()
+    }
 }
 
 class FakeUserDao : UserDao {
@@ -681,6 +772,16 @@ class FakeUserDao : UserDao {
         return before - users.value.size
     }
 
+    override suspend fun getLocalOnlyUserIds(): List<String> {
+        return users.value.filter { it.passwordHash.isNotEmpty() }.map { it.id }
+    }
+
+    override suspend fun deleteCloudUserMirror(userId: String): Int {
+        val before = users.value.size
+        users.update { list -> list.filterNot { it.id == userId && it.passwordHash.isEmpty() } }
+        return before - users.value.size
+    }
+
     override suspend fun updateEmailDirect(userId: String, email: String, updatedAtEpochMillis: Long): Int {
         var updated = 0
         users.update { list ->
@@ -698,12 +799,20 @@ class FakeUserDao : UserDao {
 
     fun storedEntityForEmail(email: String): UserEntity? =
         users.value.firstOrNull { it.email == email.trim().lowercase() }
+
+    fun snapshot(): List<UserEntity> = users.value.toList()
+
+    fun restore(snapshot: List<UserEntity>) {
+        users.value = snapshot.toList()
+    }
 }
 
 class FakeSessionStorage(
     var currentSession: SessionRecord? = null,
 ) : SessionStorage {
     var shouldThrowOnRead: Boolean = false
+    private val pendingCleanupUserIds = linkedSetOf<String>()
+    private var pendingCloudSignOut = false
 
     override fun readSession(): SessionRecord? {
         if (shouldThrowOnRead) throw IllegalStateException("Simulated session storage failure")
@@ -716,5 +825,23 @@ class FakeSessionStorage(
 
     override fun clearSession() {
         currentSession = null
+    }
+
+    override fun getPendingCleanupUserIds(): Set<String> = pendingCleanupUserIds.toSet()
+
+    override fun addPendingCleanupUserId(userId: String) {
+        if (userId.isNotBlank()) {
+            pendingCleanupUserIds += userId
+        }
+    }
+
+    override fun removePendingCleanupUserId(userId: String) {
+        pendingCleanupUserIds.remove(userId)
+    }
+
+    override fun isPendingCloudSignOut(): Boolean = pendingCloudSignOut
+
+    override fun setPendingCloudSignOut(pending: Boolean) {
+        pendingCloudSignOut = pending
     }
 }

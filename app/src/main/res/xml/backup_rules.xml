@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <include domain="database" path="findit.db" />
+    <exclude domain="database" path="findit.db" />
+    <exclude domain="database" path="findit.db-wal" />
+    <exclude domain="database" path="findit.db-shm" />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="file" path="report_images" />
 </full-backup-content>

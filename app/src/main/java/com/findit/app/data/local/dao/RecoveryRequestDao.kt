@@ -60,4 +60,15 @@ interface RecoveryRequestDao {
 
     @Update
     suspend fun update(entity: RecoveryRequestEntity): Int
+
+    @Query(
+        "DELETE FROM recovery_requests WHERE syncState = 'SYNCED' " +
+            "AND (requesterId = :userId OR reporterId = :userId) " +
+            "AND requesterId NOT IN (:protectedUserIds) " +
+            "AND reporterId NOT IN (:protectedUserIds)",
+    )
+    suspend fun deleteSyncedForAccount(userId: String, protectedUserIds: List<String>): Int
+
+    @Query("SELECT DISTINCT itemId FROM recovery_requests")
+    suspend fun getReferencedReportIds(): List<Long>
 }

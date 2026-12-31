@@ -22,7 +22,10 @@ data class Report(
     val cloudImagePath: String? = null,
     val syncState: SyncState = SyncState.PENDING_UPLOAD,
     val isDeletedLocally: Boolean = false,
-)
+) {
+    val isImageLocalOnly: Boolean
+        get() = !imageUri.isNullOrBlank() && cloudImagePath.isNullOrBlank()
+}
 
 /** Whether the person is missing an item or has found one. */
 enum class ReportKind(val label: String) {

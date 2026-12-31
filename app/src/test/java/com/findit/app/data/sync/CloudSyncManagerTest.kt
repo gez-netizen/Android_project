@@ -261,7 +261,7 @@ class CloudSyncManagerTest {
     }
 
     @Test
-    fun imageUploadFailureMarksSyncFailedAndRetriesLater() = runTest(testDispatcher) {
+    fun imageUploadFailureStillSyncsMetadataPreservesLocalOnlyImageAndRetriesWithoutDuplicates() = runTest(testDispatcher) {
         cloudImageService.shouldFailUpload = true
         val localId = reportRepository.addReport(
             Report(
@@ -280,16 +280,89 @@ class CloudSyncManagerTest {
             ),
         )
 
-        val failedResult = syncManager.syncNow()
-        assertTrue(failedResult.isFailure)
-        assertTrue(syncManager.syncStatus.value is CloudSyncStatus.SyncFailed)
-        assertTrue(syncScheduler.oneTimeEnqueuedCount >= 1)
-        assertEquals(SyncState.PENDING_UPLOAD.name, reportDao.getById(localId)?.syncState)
+        // 2 & 4: Report metadata syncs to Firestore while failed image remains local-only & pending retry
+        val result = syncManager.syncNow()
+        assertTrue(result.isSuccess)
+        val afterFailure = reportDao.getById(localId)!!
+        assertNotNull(afterFailure.cloudId)
+        assertEquals("/local/keys.jpg", afterFailure.imageUri)
+        assertNull(afterFailure.cloudImagePath)
+        assertEquals(SyncState.PENDING_UPLOAD.name, afterFailure.syncState)
+        assertTrue(reportRepository.getReportById(localId)!!.isImageLocalOnly)
+        assertEquals(1, cloudReportSource.reports.value.size)
+        assertNull(cloudReportSource.reports.value[afterFailure.cloudId]?.cloudImagePath)
 
-        // Recover image service -> retry succeeds cleanly
+        // 5: Repeated retry while failing still does not duplicate reports in Room or Firestore
+        assertTrue(syncManager.syncNow().isSuccess)
+        assertEquals(1, cloudReportSource.reports.value.size)
+        assertEquals(1, reportDao.getAll().size)
+
+        // 3 & 5: Recover image service -> retry uploads image and updates existing cloud report without duplicates
         cloudImageService.shouldFailUpload = false
         assertTrue(syncManager.syncNow().isSuccess)
-        assertEquals(SyncState.SYNCED.name, reportDao.getById(localId)?.syncState)
+        val afterRecovery = reportDao.getById(localId)!!
+        assertEquals(SyncState.SYNCED.name, afterRecovery.syncState)
+        assertEquals("report_images/uid_alice/${afterRecovery.cloudId}.jpg", afterRecovery.cloudImagePath)
+        assertFalse(reportRepository.getReportById(localId)!!.isImageLocalOnly)
+        assertEquals(1, cloudReportSource.reports.value.size)
+        assertEquals(1, reportDao.getAll().size)
+        assertEquals(
+            "report_images/uid_alice/${afterRecovery.cloudId}.jpg",
+            cloudReportSource.reports.value[afterRecovery.cloudId]?.cloudImagePath,
+        )
+    }
+
+    @Test
+    fun reportSyncSucceedsWithLocalOnlyImageWhenStorageIsDisabled() = runTest(testDispatcher) {
+        val sparkSyncManager = CloudSyncManager(
+            isCloudEnabled = { true },
+            currentAuthProvider = { AuthState.Authenticated(activeUser, isGuest = false, 10_000L) },
+            reportDao = reportDao,
+            recoveryRequestDao = recoveryDao,
+            notificationDao = notificationDao,
+            reportMatchDao = matchDao,
+            matchRepository = matchRepository,
+            userPreferencesRepository = prefsRepository,
+            cloudReportDataSource = cloudReportSource,
+            cloudRecoveryRequestDataSource = cloudRecoverySource,
+            cloudNotificationDataSource = cloudNotificationSource,
+            cloudUserDataSource = cloudUserSource,
+            cloudMatchPreferenceDataSource = cloudMatchPrefSource,
+            cloudImageStorageService = null,
+            isCloudStorageEnabled = { false },
+            networkMonitor = networkMonitor,
+            syncScheduler = syncScheduler,
+            deviceIdProvider = { "device_1" },
+            nowProvider = { clock++ },
+            scope = syncScope,
+        )
+
+        val localId = reportRepository.addReport(
+            Report(
+                title = "Blue Water Bottle",
+                description = "Insulated flask with campus stickers",
+                category = ItemCategory.OTHER,
+                kind = ReportKind.FOUND,
+                status = ReportStatus.OPEN,
+                location = "Gym Lobby",
+                eventDateEpochMillis = 90_000L,
+                identifyingCharacteristics = "Blue cap",
+                imageUri = "/local/bottle.jpg",
+                reward = null,
+                ownerId = activeUser.id,
+                reportedAtEpochMillis = 95_000L,
+            ),
+        )
+
+        assertTrue(sparkSyncManager.syncNow().isSuccess)
+        val synced = reportDao.getById(localId)!!
+        assertEquals(SyncState.SYNCED.name, synced.syncState)
+        assertNotNull(synced.cloudId)
+        assertEquals("/local/bottle.jpg", synced.imageUri)
+        assertNull(synced.cloudImagePath)
+        assertTrue(reportRepository.getReportById(localId)!!.isImageLocalOnly)
+        assertEquals(1, cloudReportSource.reports.value.size)
+        assertNull(cloudReportSource.reports.value[synced.cloudId]?.cloudImagePath)
     }
 
     @Test
@@ -659,5 +732,223 @@ class CloudSyncManagerTest {
         assertTrue(cloudImageService.deletedPaths.contains(initialCloudPath))
         assertNull(cloudReportSource.reports.value[currentReport.cloudId]?.cloudImagePath)
         assertEquals(1, cloudMatchPrefSource.observeDismissedPairs(activeUser.id).first().size)
+    }
+
+    @Test
+    fun dualQueryRecoveryListenerSyncsRequesterAndReporterWithoutDuplicatesOrUnrelatedLeak() = runTest(testDispatcher) {
+        // Seed two cloud reports: one owned by Alice (incoming claim target), one owned by Bob (Alice claims it),
+        // and one owned by Carol (unrelated claim target).
+        val aliceReport = CloudReportDto(
+            cloudId = "cloud_alice_report",
+            title = "Alice Found Wallet",
+            description = "Brown leather wallet found near library entrance",
+            category = ItemCategory.WALLET.name,
+            kind = ReportKind.FOUND.name,
+            status = ReportStatus.OPEN.name,
+            location = "Library",
+            eventDateEpochMillis = 90_000L,
+            identifyingCharacteristics = null,
+            cloudImagePath = null,
+            reward = null,
+            ownerId = activeUser.id,
+            reportedAtEpochMillis = 90_000L,
+            updatedAtEpochMillis = 90_000L,
+        )
+        val bobReport = aliceReport.copy(cloudId = "cloud_bob_report", title = "Bob Lost Keys", kind = ReportKind.LOST.name, ownerId = "uid_bob")
+        val carolReport = aliceReport.copy(cloudId = "cloud_carol_report", title = "Carol Found Bag", ownerId = "uid_carol")
+        cloudReportSource.reports.value = mapOf(
+            aliceReport.cloudId to aliceReport,
+            bobReport.cloudId to bobReport,
+            carolReport.cloudId to carolReport,
+        )
+
+        val requesterQueryDocs = kotlinx.coroutines.flow.MutableStateFlow<Map<String, CloudRecoveryRequestDto>>(emptyMap())
+        val reporterQueryDocs = kotlinx.coroutines.flow.MutableStateFlow<Map<String, CloudRecoveryRequestDto>>(emptyMap())
+        val dualSource = object : com.findit.app.data.remote.CloudRecoveryRequestDataSource {
+            override fun observeRequestsForUser(uid: String) =
+                com.findit.app.data.remote.firebase.combineRecoveryRequestStreams(
+                    requesterStream = requesterQueryDocs.let { flow ->
+                        kotlinx.coroutines.flow.flow {
+                            flow.collect { map -> emit(map.filterValues { it.requesterId == uid }) }
+                        }
+                    },
+                    reporterStream = reporterQueryDocs.let { flow ->
+                        kotlinx.coroutines.flow.flow {
+                            flow.collect { map -> emit(map.filterValues { it.reporterId == uid }) }
+                        }
+                    },
+                )
+
+            override suspend fun fetchRequestsForUser(uid: String) = Result.success(
+                com.findit.app.data.remote.firebase.mergeRecoveryRequestMaps(
+                    requesterQueryDocs.value.filterValues { it.requesterId == uid },
+                    reporterQueryDocs.value.filterValues { it.reporterId == uid },
+                ),
+            )
+
+            override suspend fun upsertRequest(request: CloudRecoveryRequestDto) = Result.success(Unit)
+        }
+
+        val dualSyncManager = CloudSyncManager(
+            isCloudEnabled = { true },
+            currentAuthProvider = { AuthState.Authenticated(activeUser, isGuest = false, 10_000L) },
+            reportDao = reportDao,
+            recoveryRequestDao = recoveryDao,
+            notificationDao = notificationDao,
+            reportMatchDao = matchDao,
+            matchRepository = matchRepository,
+            userPreferencesRepository = prefsRepository,
+            cloudReportDataSource = cloudReportSource,
+            cloudRecoveryRequestDataSource = dualSource,
+            cloudNotificationDataSource = cloudNotificationSource,
+            cloudUserDataSource = cloudUserSource,
+            cloudMatchPreferenceDataSource = cloudMatchPrefSource,
+            cloudImageStorageService = cloudImageService,
+            networkMonitor = networkMonitor,
+            syncScheduler = syncScheduler,
+            deviceIdProvider = { "device_1" },
+            nowProvider = { clock++ },
+            scope = syncScope,
+        )
+
+        // First pull reports so parent reports exist in Room before request snapshots arrive
+        assertTrue(dualSyncManager.syncNow().isSuccess)
+        dualSyncManager.startRealtimeSyncIfEligible(AuthState.Authenticated(activeUser, isGuest = false, 10_000L))
+        testScheduler.advanceUntilIdle()
+
+        val outgoingReq = CloudRecoveryRequestDto(
+            cloudId = "req_outgoing",
+            itemCloudId = bobReport.cloudId,
+            requesterId = activeUser.id,
+            reporterId = "uid_bob",
+            message = "These are my keys with a brass tag",
+            privateVerificationDetails = "Keychain says Room 204",
+            additionalNote = null,
+            status = RecoveryRequestStatus.PENDING.name,
+            reporterConfirmedRecovery = false,
+            requesterAcknowledgedRecovery = false,
+            createdAtEpochMillis = 91_000L,
+            updatedAtEpochMillis = 91_000L,
+        )
+        val incomingReq = outgoingReq.copy(
+            cloudId = "req_incoming",
+            itemCloudId = aliceReport.cloudId,
+            requesterId = "uid_dan",
+            reporterId = activeUser.id,
+            updatedAtEpochMillis = 92_000L,
+        )
+        val unrelatedReq = outgoingReq.copy(
+            cloudId = "req_unrelated",
+            itemCloudId = carolReport.cloudId,
+            requesterId = "uid_bob",
+            reporterId = "uid_carol",
+            updatedAtEpochMillis = 93_000L,
+        )
+
+        // Emit across both query streams + an overlapping entry + an unrelated entry
+        requesterQueryDocs.value = mapOf(
+            outgoingReq.cloudId to outgoingReq,
+            unrelatedReq.cloudId to unrelatedReq,
+        )
+        reporterQueryDocs.value = mapOf(
+            incomingReq.cloudId to incomingReq,
+            outgoingReq.cloudId to outgoingReq, // overlap shouldn't duplicate
+            unrelatedReq.cloudId to unrelatedReq,
+        )
+        testScheduler.advanceUntilIdle()
+
+        val outgoingDomain = recoveryRepository.observeSubmittedRequests(activeUser.id).first()
+        val incomingDomain = recoveryRepository.observeIncomingRequests(activeUser.id).first()
+        assertEquals(listOf("req_outgoing"), outgoingDomain.map { it.request.cloudId })
+        assertEquals(listOf("req_incoming"), incomingDomain.map { it.request.cloudId })
+        assertNull(recoveryDao.getByCloudId("req_unrelated"))
+
+        // Update incoming request via reporter stream -> updates existing Room record cleanly
+        reporterQueryDocs.value = mapOf(
+            incomingReq.cloudId to incomingReq.copy(
+                status = RecoveryRequestStatus.APPROVED.name,
+                updatedAtEpochMillis = 94_000L,
+            ),
+        )
+        testScheduler.advanceUntilIdle()
+        val refreshedIncoming = recoveryRepository.observeIncomingRequests(activeUser.id).first()
+        assertEquals(1, refreshedIncoming.size)
+        assertEquals(RecoveryRequestStatus.APPROVED, refreshedIncoming.single().request.status)
+
+        dualSyncManager.stopRealtimeSync()
+    }
+
+    @Test
+    fun syncNow_sanitizesRawSdkAndNetworkErrorsWithoutLeakingDetails() = runTest(testDispatcher) {
+        val rawSecretLeak = "PERMISSION_DENIED on users/uid_secret_123/token=AIzaSecretDemoToken host=192.168.1.99"
+        val failingReportSource = object : com.findit.app.data.remote.CloudReportDataSource {
+            override fun observeRecentReports(limit: Int) = kotlinx.coroutines.flow.flow<List<CloudReportDto>> {
+                throw java.net.UnknownHostException(rawSecretLeak)
+            }
+            override suspend fun fetchRecentReports(limit: Int) = Result.success(emptyList<CloudReportDto>())
+            override suspend fun upsertReport(report: CloudReportDto) = Result.success(Unit)
+            override suspend fun softDeleteReport(cloudId: String, ownerId: String, deletedAtEpochMillis: Long) =
+                Result.success(Unit)
+        }
+        val failingSyncManager = CloudSyncManager(
+            isCloudEnabled = { true },
+            currentAuthProvider = { AuthState.Authenticated(activeUser, isGuest = false, 10_000L) },
+            reportDao = reportDao,
+            recoveryRequestDao = recoveryDao,
+            notificationDao = notificationDao,
+            reportMatchDao = matchDao,
+            matchRepository = matchRepository,
+            userPreferencesRepository = prefsRepository,
+            cloudReportDataSource = failingReportSource,
+            cloudRecoveryRequestDataSource = null,
+            cloudNotificationDataSource = null,
+            cloudUserDataSource = cloudUserSource,
+            cloudMatchPreferenceDataSource = cloudMatchPrefSource,
+            cloudImageStorageService = cloudImageService,
+            networkMonitor = networkMonitor,
+            syncScheduler = syncScheduler,
+            deviceIdProvider = { "device_1" },
+            nowProvider = { clock++ },
+            scope = syncScope,
+        )
+
+        failingSyncManager.startRealtimeSyncIfEligible(AuthState.Authenticated(activeUser, isGuest = false, 10_000L))
+        testScheduler.advanceUntilIdle()
+        failingSyncManager.stopRealtimeSync()
+
+        val status = failingSyncManager.syncStatus.value as CloudSyncStatus.SyncFailed
+        assertEquals("Network error while syncing. Changes remain saved locally.", status.message)
+        assertEquals("NETWORK_IO_ERROR", status.diagnosticCode)
+        assertFalse(status.message.contains("uid_secret_123"))
+        assertFalse(status.message.contains("AIzaSecretDemoToken"))
+        assertFalse(status.message.contains("192.168.1.99"))
+
+        val permissionSanitized = CloudSyncManager.sanitizeFirestoreCodeName("PERMISSION_DENIED")
+        assertEquals("You do not have permission to sync some items.", permissionSanitized.userMessage)
+        assertEquals("FIRESTORE_PERMISSION_DENIED", permissionSanitized.diagnosticCode)
+
+        val unauthSanitized = CloudSyncManager.sanitizeFirestoreCodeName("UNAUTHENTICATED")
+        assertEquals("Please sign in again to continue syncing.", unauthSanitized.userMessage)
+        assertEquals("FIRESTORE_UNAUTHENTICATED", unauthSanitized.diagnosticCode)
+
+        val unavailableSanitized = CloudSyncManager.sanitizeFirestoreCodeName("UNAVAILABLE")
+        assertEquals(
+            "Cloud service is temporarily unreachable. Changes remain saved locally.",
+            unavailableSanitized.userMessage,
+        )
+        assertEquals("FIRESTORE_UNAVAILABLE", unavailableSanitized.diagnosticCode)
+
+        val runtimeLeak = IllegalStateException("Unexpected internal endpoint https://internal.example/path?key=secret")
+        val sanitizedRuntime = CloudSyncManager.sanitizeSyncError(runtimeLeak)
+        assertEquals("Sync could not complete right now. Please try again.", sanitizedRuntime.userMessage)
+        assertEquals("SYNC_IllegalStateException", sanitizedRuntime.diagnosticCode)
+        assertFalse(sanitizedRuntime.userMessage.contains("internal.example"))
+        assertFalse(sanitizedRuntime.diagnosticCode.contains("secret"))
+
+        val securitySanitized = CloudSyncManager.sanitizeSyncError(
+            SecurityException("Binder token leak uid=uid_999"),
+        )
+        assertEquals("Access denied while syncing data.", securitySanitized.userMessage)
+        assertEquals("SECURITY_ERROR", securitySanitized.diagnosticCode)
     }
 }

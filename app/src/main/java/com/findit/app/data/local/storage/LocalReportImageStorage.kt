@@ -66,6 +66,14 @@ class LocalReportImageStorage(
         }
     }
 
+    override suspend fun deleteOrphanedCloudImages(referencedPaths: Set<String>) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                deleteOrphanedCloudFilesInDir(imagesDir, referencedPaths)
+            }
+        }
+    }
+
     private fun isManagedLocalFile(path: String): Boolean {
         val candidate = File(path)
         return candidate.parentFile?.absolutePath == imagesDir.absolutePath
@@ -80,8 +88,21 @@ class LocalReportImageStorage(
         return sample
     }
 
-    private companion object {
+    companion object {
         const val MAX_DIMENSION_PX = 1600
         const val JPEG_QUALITY = 85
+        const val CLOUD_CACHE_PREFIX = "cloud_"
+
+        internal fun deleteOrphanedCloudFilesInDir(dir: File, referencedPaths: Set<String>) {
+            val normalizedReferenced = referencedPaths.mapTo(HashSet()) { File(it).absolutePath }
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile &&
+                    file.name.startsWith(CLOUD_CACHE_PREFIX) &&
+                    file.absolutePath !in normalizedReferenced
+                ) {
+                    file.delete()
+                }
+            }
+        }
     }
 }

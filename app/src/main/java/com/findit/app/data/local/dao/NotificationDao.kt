@@ -44,4 +44,10 @@ interface NotificationDao {
 
     @Query("DELETE FROM notifications WHERE recipientId = :recipientId")
     suspend fun clearForRecipient(recipientId: String): Int
+
+    @Query("DELETE FROM notifications WHERE recipientId = :recipientId AND syncState = 'SYNCED'")
+    suspend fun deleteSyncedForRecipient(recipientId: String): Int
+
+    @Query("SELECT DISTINCT relatedReportId FROM notifications WHERE relatedReportId IS NOT NULL")
+    suspend fun getReferencedReportIds(): List<Long>
 }

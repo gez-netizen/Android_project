@@ -605,3 +605,128 @@ test('UserPreferences & Devices [DENIED] 28: Other user cannot read or modify pr
   await assertFails(deleteDoc(doc(malloryDb, 'users', 'uid_alice', 'devices', 'dev_1')));
   await assertFails(setDoc(doc(malloryDb, 'users', 'uid_alice', 'match_preferences', 'r3_r4'), { dismissed: true }));
 });
+
+test('Notifications [ALLOWED] 29: Valid role and status combinations for recovery notifications and self-notifications', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'reports', 'item_bob'), validReportData('uid_bob', { cloudId: 'item_bob', kind: 'FOUND' }));
+    await setDoc(
+      doc(db, 'recovery_requests', 'req_approved'),
+      validRecoveryRequestData('uid_alice', 'uid_bob', 'item_bob', { cloudId: 'req_approved', status: 'APPROVED' }),
+    );
+    await setDoc(
+      doc(db, 'recovery_requests', 'req_rejected'),
+      validRecoveryRequestData('uid_alice', 'uid_bob', 'item_bob', { cloudId: 'req_rejected', status: 'REJECTED' }),
+    );
+    await setDoc(
+      doc(db, 'recovery_requests', 'req_handover_rep'),
+      validRecoveryRequestData('uid_alice', 'uid_bob', 'item_bob', {
+        cloudId: 'req_handover_rep',
+        status: 'APPROVED',
+        reporterConfirmedRecovery: true,
+        requesterAcknowledgedRecovery: false,
+      }),
+    );
+    await setDoc(
+      doc(db, 'recovery_requests', 'req_handover_req'),
+      validRecoveryRequestData('uid_alice', 'uid_bob', 'item_bob', {
+        cloudId: 'req_handover_req',
+        status: 'APPROVED',
+        reporterConfirmedRecovery: false,
+        requesterAcknowledgedRecovery: true,
+      }),
+    );
+    await setDoc(
+      doc(db, 'recovery_requests', 'req_completed'),
+      validRecoveryRequestData('uid_alice', 'uid_bob', 'item_bob', {
+        cloudId: 'req_completed',
+        status: 'COMPLETED',
+        reporterConfirmedRecovery: true,
+        requesterAcknowledgedRecovery: true,
+      }),
+    );
+  });
+
+  const aliceDb = testEnv.authenticatedContext('uid_alice').firestore();
+  const bobDb = testEnv.authenticatedContext('uid_bob').firestore();
+
+  const notif = (id, recipientId, relatedRequestCloudId, type) => ({
+    cloudId: id,
+    recipientId,
+    relatedReportCloudId: 'item_bob',
+    relatedRequestCloudId,
+    type,
+    title: `Notification ${type}`,
+    message: `Valid ${type} update`,
+    isUnread: true,
+    createdAtEpochMillis: 1700000010000,
+  });
+
+  await assertSucceeds(setDoc(doc(bobDb, 'users', 'uid_alice', 'notifications', 'ok_approved'), notif('ok_approved', 'uid_alice', 'req_approved', 'REQUEST_APPROVED')));
+  await assertSucceeds(setDoc(doc(bobDb, 'users', 'uid_alice', 'notifications', 'ok_rejected'), notif('ok_rejected', 'uid_alice', 'req_rejected', 'REQUEST_REJECTED')));
+  await assertSucceeds(setDoc(doc(bobDb, 'users', 'uid_alice', 'notifications', 'ok_handover_rep'), notif('ok_handover_rep', 'uid_alice', 'req_handover_rep', 'HANDOVER_CONFIRMED')));
+  await assertSucceeds(setDoc(doc(aliceDb, 'users', 'uid_bob', 'notifications', 'ok_handover_req'), notif('ok_handover_req', 'uid_bob', 'req_handover_req', 'HANDOVER_CONFIRMED')));
+  await assertSucceeds(setDoc(doc(aliceDb, 'users', 'uid_bob', 'notifications', 'ok_recovered_cross'), notif('ok_recovered_cross', 'uid_bob', 'req_completed', 'ITEM_RECOVERED')));
+  await assertSucceeds(setDoc(doc(aliceDb, 'users', 'uid_alice', 'notifications', 'ok_recovered_self'), notif('ok_recovered_self', 'uid_alice', 'req_completed', 'ITEM_RECOVERED')));
+});
+
+test('Notifications [DENIED] 30: Wrong actor, mismatched status, unrelated user, and missing recovery request', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'reports', 'item_bob'), validReportData('uid_bob', { cloudId: 'item_bob', kind: 'FOUND' }));
+    await setDoc(
+      doc(db, 'recovery_requests', 'req_pending'),
+      validRecoveryRequestData('uid_alice', 'uid_bob', 'item_bob', { cloudId: 'req_pending', status: 'PENDING' }),
+    );
+    await setDoc(
+      doc(db, 'recovery_requests', 'req_approved'),
+      validRecoveryRequestData('uid_alice', 'uid_bob', 'item_bob', {
+        cloudId: 'req_approved',
+        status: 'APPROVED',
+        reporterConfirmedRecovery: false,
+        requesterAcknowledgedRecovery: true,
+      }),
+    );
+    await setDoc(
+      doc(db, 'recovery_requests', 'req_completed'),
+      validRecoveryRequestData('uid_alice', 'uid_bob', 'item_bob', {
+        cloudId: 'req_completed',
+        status: 'COMPLETED',
+        reporterConfirmedRecovery: true,
+        requesterAcknowledgedRecovery: true,
+      }),
+    );
+  });
+
+  const aliceDb = testEnv.authenticatedContext('uid_alice').firestore();
+  const bobDb = testEnv.authenticatedContext('uid_bob').firestore();
+  const malloryDb = testEnv.authenticatedContext('uid_mallory').firestore();
+
+  const notif = (id, recipientId, relatedRequestCloudId, type) => ({
+    cloudId: id,
+    recipientId,
+    relatedReportCloudId: 'item_bob',
+    relatedRequestCloudId,
+    type,
+    title: `Invalid ${type}`,
+    message: 'Should be rejected by rules',
+    isUnread: true,
+    createdAtEpochMillis: 1700000020000,
+  });
+
+  // Wrong actor
+  await assertFails(setDoc(doc(bobDb, 'users', 'uid_alice', 'notifications', 'wrong_actor_new'), notif('wrong_actor_new', 'uid_alice', 'req_pending', 'NEW_RECOVERY_REQUEST')));
+  await assertFails(setDoc(doc(aliceDb, 'users', 'uid_bob', 'notifications', 'wrong_actor_app'), notif('wrong_actor_app', 'uid_bob', 'req_approved', 'REQUEST_APPROVED')));
+  await assertFails(setDoc(doc(bobDb, 'users', 'uid_alice', 'notifications', 'wrong_flag_handover'), notif('wrong_flag_handover', 'uid_alice', 'req_approved', 'HANDOVER_CONFIRMED')));
+
+  // Status mismatch
+  await assertFails(setDoc(doc(aliceDb, 'users', 'uid_bob', 'notifications', 'bad_status_new'), notif('bad_status_new', 'uid_bob', 'req_approved', 'NEW_RECOVERY_REQUEST')));
+  await assertFails(setDoc(doc(bobDb, 'users', 'uid_alice', 'notifications', 'bad_status_app'), notif('bad_status_app', 'uid_alice', 'req_pending', 'REQUEST_APPROVED')));
+  await assertFails(setDoc(doc(bobDb, 'users', 'uid_alice', 'notifications', 'bad_status_rej'), notif('bad_status_rej', 'uid_alice', 'req_pending', 'REQUEST_REJECTED')));
+  await assertFails(setDoc(doc(bobDb, 'users', 'uid_alice', 'notifications', 'bad_status_handover'), notif('bad_status_handover', 'uid_alice', 'req_pending', 'HANDOVER_CONFIRMED')));
+  await assertFails(setDoc(doc(aliceDb, 'users', 'uid_bob', 'notifications', 'bad_status_rec'), notif('bad_status_rec', 'uid_bob', 'req_approved', 'ITEM_RECOVERED')));
+
+  // Unrelated user & missing recovery request
+  await assertFails(setDoc(doc(malloryDb, 'users', 'uid_alice', 'notifications', 'unrelated_rec'), notif('unrelated_rec', 'uid_alice', 'req_completed', 'ITEM_RECOVERED')));
+  await assertFails(setDoc(doc(aliceDb, 'users', 'uid_bob', 'notifications', 'missing_req'), notif('missing_req', 'uid_bob', 'nonexistent_req', 'NEW_RECOVERY_REQUEST')));
+});

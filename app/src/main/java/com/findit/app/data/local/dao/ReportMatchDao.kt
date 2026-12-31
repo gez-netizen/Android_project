@@ -59,4 +59,17 @@ interface ReportMatchDao {
 
     @Query("UPDATE report_matches SET foundOwnerId = :newUserId WHERE foundOwnerId = :oldUserId")
     suspend fun reassignFoundOwner(oldUserId: String, newUserId: String): Int
+
+    @Query(
+        "DELETE FROM report_matches WHERE (lostOwnerId = :userId OR foundOwnerId = :userId) " +
+            "AND lostOwnerId NOT IN (:protectedUserIds) " +
+            "AND foundOwnerId NOT IN (:protectedUserIds)",
+    )
+    suspend fun deleteForAccount(userId: String, protectedUserIds: List<String>): Int
+
+    @Query("SELECT DISTINCT lostReportId FROM report_matches")
+    suspend fun getReferencedLostReportIds(): List<Long>
+
+    @Query("SELECT DISTINCT foundReportId FROM report_matches")
+    suspend fun getReferencedFoundReportIds(): List<Long>
 }

@@ -134,6 +134,15 @@ class SyncConflictResolverTest {
     }
 
     @Test
+    fun pendingLocalImageWithEqualTimestampIsPreservedOverCloudEchoWithoutImage() {
+        val local = reportEntity(updatedAt = 50_000L, syncState = SyncState.PENDING_UPLOAD)
+            .copy(imageUri = "/local/photo.jpg", cloudImagePath = null)
+        val remote = remoteReport(updatedAt = 50_000L)
+
+        assertEquals(ReportMergeDecision.KeepLocal, SyncConflictResolver.resolveReportConflict(local, remote))
+    }
+
+    @Test
     fun recoveryConfirmationsAreMonotonicAndCompleteWhenBothPartiesConfirm() {
         val local = recoveryEntity(
             status = RecoveryRequestStatus.APPROVED,

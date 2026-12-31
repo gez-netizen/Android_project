@@ -241,6 +241,14 @@ fun ReportDetailScreen(
                         shape = MaterialTheme.shapes.large,
                     )
 
+                    if (report.isImageLocalOnly) {
+                        Text(
+                            text = "Photo stored locally on this device (not uploaded to cloud).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(FindItSpacing.sm),
                         verticalAlignment = Alignment.CenterVertically,

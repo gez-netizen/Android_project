@@ -52,8 +52,12 @@ object SyncConflictResolver {
         if (local.syncState == SyncState.PENDING_DELETE.name) {
             return ReportMergeDecision.KeepLocal
         }
+        val hasPendingLocalImage = !local.imageUri.isNullOrBlank() &&
+            local.cloudImagePath.isNullOrBlank() &&
+            remote.cloudImagePath.isNullOrBlank()
         if (local.syncState == SyncState.PENDING_UPLOAD.name &&
-            local.updatedAtEpochMillis > remote.updatedAtEpochMillis
+            (local.updatedAtEpochMillis > remote.updatedAtEpochMillis ||
+                (hasPendingLocalImage && local.updatedAtEpochMillis >= remote.updatedAtEpochMillis))
         ) {
             return ReportMergeDecision.KeepLocal
         }

@@ -31,6 +31,7 @@ class FakeCloudAuthDataSource : CloudAuthDataSource {
     var activeAccount: Account? = null
 
     var simulatedAuthError: Throwable? = null
+    var shouldFailSignOut: Boolean = false
     val passwordResetRequests = mutableListOf<String>()
 
     override val currentUid: String?
@@ -118,6 +119,9 @@ class FakeCloudAuthDataSource : CloudAuthDataSource {
     }
 
     override suspend fun signOut() {
+        if (shouldFailSignOut) {
+            throw IllegalStateException("Simulated FirebaseAuth signOut failure")
+        }
         activeAccount = null
     }
 }

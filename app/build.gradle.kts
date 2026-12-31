@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -22,8 +23,75 @@ android {
         versionName = "1.0"
     }
 
+    val localProperties = Properties().apply {
+        val file = rootProject.file("local.properties")
+        if (file.exists()) {
+            file.inputStream().use(::load)
+        }
+    }
+
+    fun signingProp(localKey: String, envKey: String): String? {
+        return localProperties.getProperty(localKey)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: System.getenv(envKey)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    val releaseStoreFilePath = signingProp("releaseStoreFile", "FINDIT_RELEASE_STORE_FILE")
+    val releaseStorePassword = signingProp("releaseStorePassword", "FINDIT_RELEASE_STORE_PASSWORD")
+    val releaseKeyAlias = signingProp("releaseKeyAlias", "FINDIT_RELEASE_KEY_ALIAS")
+    val releaseKeyPassword = signingProp("releaseKeyPassword", "FINDIT_RELEASE_KEY_PASSWORD")
+    val resolvedReleaseKeystore = releaseStoreFilePath?.let { path ->
+        val candidate = file(path)
+        if (candidate.isAbsolute) candidate else rootProject.file(path)
+    }
+    val hasReleaseSigning =
+        resolvedReleaseKeystore != null &&
+            resolvedReleaseKeystore.exists() &&
+            releaseStorePassword != null &&
+            releaseKeyAlias != null &&
+            releaseKeyPassword != null
+
+    if (hasReleaseSigning) {
+        signingConfigs {
+            create("release") {
+                storeFile = resolvedReleaseKeystore
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    } else {
+        logger.lifecycle(
+            "FindIt release signing is not configured (provide releaseStoreFile, releaseStorePassword, " +
+                "releaseKeyAlias, releaseKeyPassword in local.properties or FINDIT_RELEASE_* env vars); " +
+                "release builds will remain unsigned.",
+        )
+    }
+
     buildTypes {
+        debug {
+            val useFirebaseEmulator =
+                (project.findProperty("useFirebaseEmulator") as? String)?.toBooleanStrictOrNull() ?: true
+            val enableCloudStorage =
+                (project.findProperty("enableCloudStorage") as? String)?.toBooleanStrictOrNull() ?: true
+            val emulatorHost =
+                (project.findProperty("firebaseEmulatorHost") as? String)
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: "10.0.2.2"
+            val escapedHost = emulatorHost.replace("\\", "\\\\").replace("\"", "\\\"")
+            buildConfigField("boolean", "USE_FIREBASE_EMULATOR", useFirebaseEmulator.toString())
+            buildConfigField("boolean", "ENABLE_CLOUD_STORAGE", enableCloudStorage.toString())
+            buildConfigField("String", "FIREBASE_EMULATOR_HOST", "\"$escapedHost\"")
+        }
         release {
+            val enableCloudStorage =
+                (project.findProperty("enableCloudStorage") as? String)?.toBooleanStrictOrNull() ?: false
+            buildConfigField("boolean", "USE_FIREBASE_EMULATOR", "false")
+            buildConfigField("boolean", "ENABLE_CLOUD_STORAGE", enableCloudStorage.toString())
+            buildConfigField("String", "FIREBASE_EMULATOR_HOST", "\"\"")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -45,6 +113,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
